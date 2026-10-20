@@ -491,6 +491,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
 
     fn handle_find_type_value(
         &self,
+        connection: &Connection<'_, P>,
         buf: &mut [u8],
         start: u16,
         end: u16,
@@ -507,7 +508,8 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         w.write(att::ATT_FIND_BY_TYPE_VALUE_RSP)?;
         self.att_table.iterate_from(start, |mut it| {
             while let Some((handle, att)) = it.next() {
-                if handle <= end && att.uuid == attr_type {
+                // Only attributes that the link may read are compared.
+                if handle <= end && att.uuid == attr_type && self.can_read(connection, att).is_ok() {
                     let value = att.data.value();
                     if value == Some(attr_value) {
                         if w.available() < 4 {
@@ -547,16 +549,24 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         self.att_table.iterate_from(start, |it| {
             for (handle, att) in it {
                 if handle <= end {
+                    // FIND_INFORMATION_RSP "Format" byte (Core spec, Vol 3 Part F, 3.4.3.2):
+                    // 0x01 = handle(s) + 16-bit UUID(s), 0x02 = handle(s) + 128-bit UUID(s).
+                    // `get_att_type()` returns the real format code (32-bit reports 0x02 and is
+                    // widened to 128-bit by `att_bytes()`), so the header byte, this same-type
+                    // batching check, and the body written below all agree.
+                    let format = att.uuid.get_att_type();
                     if t == 0 {
-                        t = att.uuid.get_type();
-                    } else if t != att.uuid.get_type() {
+                        t = format;
+                    } else if t != format {
                         break;
                     }
-                    if body.available() < 2 + att.uuid.as_raw().len() {
+                    let (uuid, len) = att.uuid.att_bytes();
+                    let uuid = &uuid[..len];
+                    if body.available() < 2 + uuid.len() {
                         break;
                     }
                     body.write(handle)?;
-                    body.append(att.uuid.as_raw())?;
+                    body.append(uuid)?;
                 }
             }
             Ok::<(), codec::Error>(())
@@ -697,14 +707,10 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         }
     }
 
-    fn handle_read_multiple(&self, buf: &mut [u8], handles: &[u8]) -> Result<usize, codec::Error> {
+    fn handle_read_multiple(&self, buf: &mut [u8]) -> Result<usize, codec::Error> {
+        // Read Multiple Variable is not supported.
         let w = WriteCursor::new(buf);
-        Self::error_response(
-            w,
-            att::ATT_READ_MULTIPLE_REQ,
-            u16::from_le_bytes([handles[0], handles[1]]),
-            AttErrorCode::ATTRIBUTE_NOT_FOUND,
-        )
+        Self::error_response(w, att::ATT_READ_MULTIPLE_REQ, 0, AttErrorCode::REQUEST_NOT_SUPPORTED)
     }
 
     /// Process an event and produce a response if necessary
@@ -747,7 +753,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
                 end_handle,
                 att_type,
                 att_value,
-            }) => self.handle_find_type_value(rx, *start_handle, *end_handle, *att_type, att_value)?,
+            }) => self.handle_find_type_value(connection, rx, *start_handle, *end_handle, *att_type, att_value)?,
 
             AttClient::Request(AttReq::PrepareWrite { handle, offset, value }) => {
                 self.handle_prepare_write(connection, rx, *handle, *offset, value)?
@@ -759,7 +765,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
                 self.handle_read_blob(connection, rx, *handle, *offset)?
             }
 
-            AttClient::Request(AttReq::ReadMultiple { handles }) => self.handle_read_multiple(rx, handles)?,
+            AttClient::Request(AttReq::ReadMultiple { .. }) => self.handle_read_multiple(rx)?,
 
             AttClient::Confirmation(_) => 0,
         };
@@ -859,6 +865,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
 
 #[cfg(test)]
 mod tests {
+
     use core::task::Poll;
 
     use bt_hci::param::{AddrKind, BdAddr, ConnHandle, LeConnRole};
@@ -869,6 +876,79 @@ mod tests {
     use crate::connection_manager::tests::{setup, ADDR_1};
     use crate::prelude::*;
     use crate::Address;
+
+    // Find By Type Value does not compare a value that the link cannot read.
+    #[test]
+    fn find_type_value_obeys_read_permission() {
+        const SECRET: &[u8] = b"secret";
+        const PUBLIC: &[u8] = b"public";
+        let mut table: AttributeTable<'_, NoopRawMutex, 16> = AttributeTable::new();
+        {
+            let mut svc = table.add_service(Service {
+                uuid: Uuid::new_short(0x1800),
+            });
+            let _ = svc
+                .add_characteristic_small(Uuid::new_short(0x2A00), [CharacteristicProp::Read], *b"secret")
+                .read_permission(PermissionLevel::EncryptionRequired)
+                .build();
+            let _ = svc
+                .add_characteristic_small(Uuid::new_short(0x2A01), [CharacteristicProp::Read], *b"public")
+                .build();
+        }
+        let server = AttributeServer::<_, DefaultPacketPool, 16, 1>::new(table);
+
+        let mgr = setup();
+        assert!(mgr.poll_accept(LeConnRole::Peripheral, &[], None).is_pending());
+        unwrap!(mgr.connect(
+            ConnHandle::new(0),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        let mut buf = [0u8; 32];
+        // The link has no encryption: a guess of the protected value is not found.
+        let len = server
+            .handle_find_type_value(&conn, &mut buf, 1, u16::MAX, 0x2A00, SECRET)
+            .unwrap();
+        // Error response: opcode, request opcode, handle 1, "Attribute Not Found".
+        assert_eq!(
+            &buf[..len],
+            &[att::ATT_ERROR_RSP, att::ATT_FIND_BY_TYPE_VALUE_REQ, 1, 0, 0x0A]
+        );
+        // A public value is still found.
+        let len = server
+            .handle_find_type_value(&conn, &mut buf, 1, u16::MAX, 0x2A01, PUBLIC)
+            .unwrap();
+        assert_eq!(buf[0], att::ATT_FIND_BY_TYPE_VALUE_RSP);
+        assert_eq!(len, 5);
+        // Primary service discovery by UUID still works. The last service ends
+        // at 0xFFFF.
+        let len = server
+            .handle_find_type_value(&conn, &mut buf, 1, u16::MAX, 0x2800, &0x1800u16.to_le_bytes())
+            .unwrap();
+        assert_eq!(buf[0], att::ATT_FIND_BY_TYPE_VALUE_RSP);
+        assert_eq!(&buf[1..len], &[1, 0, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn read_multiple_variable_is_not_supported() {
+        let mut table: AttributeTable<'_, NoopRawMutex, 4> = AttributeTable::new();
+        table.add_service(Service {
+            uuid: Uuid::new_short(0x1800),
+        });
+        let server = AttributeServer::<_, DefaultPacketPool, 4, 1>::new(table);
+        let mut buf = [0u8; 16];
+        let len = server.handle_read_multiple(&mut buf).unwrap();
+        // The handle in error is 0x0000 and the code is "Request Not Supported".
+        assert_eq!(
+            &buf[..len],
+            &[att::ATT_ERROR_RSP, att::ATT_READ_MULTIPLE_REQ, 0, 0, 0x06]
+        );
+    }
 
     #[test]
     fn test_attribute_server_last_handle_of_group() {
@@ -994,5 +1074,65 @@ mod tests {
                 panic!("expected connection to be accepted");
             };
         }
+    }
+
+    #[test]
+    fn find_information_reports_128bit_format_and_widens_32bit() {
+        // Regression: FIND_INFORMATION_RSP must report Format 0x02 (Core spec Vol 3 Part F,
+        // 3.4.3.2) and a full 16-byte UUID body for both 128-bit and 32-bit characteristic
+        // UUIDs. Before the fix the format byte was the uuid-kind tag (0x03 for 128-bit, which
+        // is reserved), and a 32-bit UUID emitted a 4-byte body under a 0x02 header — both
+        // malformed. A 32-bit UUID has no ATT format of its own, so it is widened against the
+        // Bluetooth base UUID.
+        let _ = env_logger::try_init();
+        const MAX_ATTRIBUTES: usize = 64;
+        const CONNECTIONS_MAX: usize = 3;
+
+        let uuid128 = [
+            0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01, 0x34, 0x12, 0x78, 0x56, 0xF0, 0xDE, 0xBC, 0x9A,
+        ];
+        let uuid32 = Uuid::Uuid32([0x11, 0x22, 0x33, 0x44]);
+
+        let mut table: AttributeTable<'_, NoopRawMutex, { MAX_ATTRIBUTES }> = AttributeTable::new();
+        let (h128, h32) = {
+            let mut svc = table.add_service(Service {
+                uuid: Uuid::new_long([0; 16]),
+            });
+            let c128 = svc
+                .add_characteristic_ro::<[u8; 2], _>(Uuid::new_long(uuid128), &[0, 0])
+                .build();
+            let c32 = svc.add_characteristic_ro::<[u8; 2], _>(uuid32, &[0, 0]).build();
+            (c128.handle, c32.handle)
+        };
+
+        let server = AttributeServer::<_, DefaultPacketPool, MAX_ATTRIBUTES, CONNECTIONS_MAX>::new(table);
+        let mut buf = [0u8; 64];
+
+        // 128-bit characteristic value: Format 0x02, the 16-byte UUID echoed back verbatim.
+        let len = server.handle_find_information(&mut buf, h128, h128).unwrap();
+        let rsp = &buf[..len];
+        assert_eq!(rsp[0], att::ATT_FIND_INFORMATION_RSP);
+        assert_eq!(
+            rsp[1], 0x02,
+            "128-bit UUID must report Format 0x02, not the 0x03 kind tag"
+        );
+        assert_eq!(len, 2 + 2 + 16, "one 18-byte entry: 2-byte handle + 16-byte UUID");
+        assert_eq!(u16::from_le_bytes([rsp[2], rsp[3]]), h128);
+        assert_eq!(&rsp[4..20], &uuid128);
+
+        // 32-bit characteristic value: Format 0x02, widened to the 128-bit base UUID.
+        let len = server.handle_find_information(&mut buf, h32, h32).unwrap();
+        let rsp = &buf[..len];
+        assert_eq!(rsp[0], att::ATT_FIND_INFORMATION_RSP);
+        assert_eq!(
+            rsp[1], 0x02,
+            "32-bit UUID has no ATT format of its own; must report 0x02"
+        );
+        assert_eq!(len, 2 + 2 + 16, "32-bit UUID must be widened to a 16-byte body");
+        assert_eq!(u16::from_le_bytes([rsp[2], rsp[3]]), h32);
+        let expected = bt_hci::uuid::BluetoothUuid128::base()
+            .set_initial_group(0x4433_2211)
+            .to_le_bytes();
+        assert_eq!(&rsp[4..20], &expected);
     }
 }

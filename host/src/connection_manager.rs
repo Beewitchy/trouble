@@ -12,6 +12,8 @@ use embassy_sync::waitqueue::WakerRegistration;
 #[cfg(feature = "security")]
 use embassy_time::TimeoutError;
 
+#[cfg(feature = "subrating")]
+use crate::connection::SubratingParams;
 use crate::connection::{ConnParams, Connection, ConnectionEvent, SecurityLevel};
 use crate::host::EventHandler;
 use crate::pdu::Pdu;
@@ -70,7 +72,7 @@ impl PrepareWriteState {
             self.handle = handle;
             self.offset = offset;
             self.len = 0;
-        } else if self.handle != handle || self.offset + self.len != offset {
+        } else if self.handle != handle || u32::from(self.offset) + u32::from(self.len) != u32::from(offset) {
             return Err(crate::att::AttErrorCode::PREPARE_QUEUE_FULL);
         }
 
@@ -198,20 +200,48 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         self.connection(index).events.try_send(event).unwrap();
     }
 
+    /// A subrate factor of 1 means every connection event is used, the connection is not subrated.
+    #[cfg(feature = "subrating")]
+    fn subrating(subrate_factor: u16, continuation_number: u16) -> Option<SubratingParams> {
+        (subrate_factor > 1).then_some(SubratingParams {
+            subrate_factor,
+            continuation_number,
+        })
+    }
+
     pub(crate) fn post_handle_event(&self, handle: ConnHandle, event: ConnectionEvent) -> Result<(), Error> {
         for entry in self.connections.borrow_mut().iter_mut() {
             if entry.state == ConnectionState::Connected && handle == entry.handle {
-                if let ConnectionEvent::ConnectionParamsUpdated {
-                    conn_interval,
-                    peripheral_latency,
-                    supervision_timeout,
-                } = event
-                {
-                    entry.params = ConnParams {
+                match event {
+                    ConnectionEvent::ConnectionParamsUpdated {
                         conn_interval,
                         peripheral_latency,
                         supervision_timeout,
+                    } => {
+                        // Changing the connection interval resets subrating.
+                        #[cfg(feature = "subrating")]
+                        if conn_interval != entry.params.conn_interval {
+                            entry.subrating_params = None;
+                        }
+                        entry.params = ConnParams {
+                            conn_interval,
+                            peripheral_latency,
+                            supervision_timeout,
+                        }
                     }
+                    // The subrate procedure leaves the connection interval alone.
+                    #[cfg(feature = "subrating")]
+                    ConnectionEvent::SubratingParamsUpdated {
+                        subrate_factor,
+                        peripheral_latency,
+                        continuation_number,
+                        supervision_timeout,
+                    } => {
+                        entry.params.peripheral_latency = peripheral_latency;
+                        entry.params.supervision_timeout = supervision_timeout;
+                        entry.subrating_params = Self::subrating(subrate_factor, continuation_number);
+                    }
+                    _ => {}
                 }
 
                 entry.events.try_send(event).map_err(|_| Error::OutOfMemory)?;
@@ -328,6 +358,11 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         self.connection(index).params
     }
 
+    #[cfg(feature = "subrating")]
+    pub(crate) fn subrating_params(&self, index: u8) -> Option<SubratingParams> {
+        self.connection(index).subrating_params
+    }
+
     pub(crate) fn set_att_mtu(&self, index: u8, mtu: u16) {
         self.connection_mut(index).att_mtu = NonZeroU16::new(mtu);
     }
@@ -439,35 +474,11 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     }
 
     pub(crate) fn disconnected(&self, h: ConnHandle, reason: Status) -> Result<(), Error> {
-        for (idx, storage) in self.connections.borrow_mut().iter_mut().enumerate() {
+        for storage in self.connections.borrow_mut().iter_mut() {
             if h == storage.handle && storage.state != ConnectionState::Disconnected {
-                storage.state = ConnectionState::Disconnected;
-                storage.reassembly.clear();
-                storage.acl_send_locked = false;
-                storage.link_credit_waker.wake();
-                storage.acl_send_lock_waker.wake();
-                let _ = storage.events.try_send(ConnectionEvent::Disconnected { reason });
-                #[cfg(feature = "gatt")]
-                {
-                    storage.gatt.clear();
-                    storage.gatt_client.clear();
-                    storage.gatt_client_waker.wake();
-                    storage.indication_in_flight = false;
-                    storage.indication_cfm_received = false;
-                    storage.indication_slot_waker.wake();
-                    storage.indication_cfm_waker.wake();
-                }
-                #[cfg(feature = "connection-metrics")]
-                storage.metrics.reset();
+                storage.disconnect(reason);
                 #[cfg(feature = "security")]
-                {
-                    storage.security_level = SecurityLevel::NoEncryption;
-                    storage.bondable = false;
-                    self.security_manager.disconnect(storage);
-                }
-                #[cfg(feature = "att-queued-writes")]
-                storage.prepare_write.clear();
-                storage.l2cap_listening = false;
+                self.security_manager.disconnect(storage);
                 return Ok(());
             }
         }
@@ -503,6 +514,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         let mut state = self.state.borrow_mut();
         let default_credits = state.default_link_credits;
         let default_att_mtu = self.default_att_mtu();
+
         for (idx, storage) in self.connections.borrow_mut().iter_mut().enumerate() {
             if ConnectionState::Disconnected == storage.state && storage.refcount == 0 {
                 storage.events.clear();
@@ -523,6 +535,10 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 storage.peer_identity = identity;
                 storage.role = role;
                 storage.params = params;
+                #[cfg(feature = "subrating")]
+                {
+                    storage.subrating_params = None;
+                }
                 #[cfg(feature = "security")]
                 {
                     storage.bond_rejected = false;
@@ -716,7 +732,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         for storage in self.connections.borrow_mut().iter_mut() {
             match storage.state {
                 ConnectionState::Connecting | ConnectionState::Connected if storage.handle == conn => {
-                    storage.att_mtu = NonZeroU16::new(default_att_mtu.min(mtu));
+                    // The ATT_MTU is never below the default of 23, even if the peer sends less.
+                    storage.att_mtu = NonZeroU16::new(default_att_mtu.min(mtu).max(23));
                     return storage.att_mtu();
                 }
                 _ => {}
@@ -902,7 +919,12 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         {
             for storage in self.connections.borrow().iter() {
                 match storage.state {
-                    ConnectionState::Connected if storage.handle == handle => {
+                    // Also handle SMP while the connection is still `Connecting`.
+                    // A central can send its Pairing Request as soon as the link is
+                    // up, before the peripheral has `accept()`ed the connection; if
+                    // we only match `Connected` here that packet is silently dropped
+                    // and pairing never starts.
+                    ConnectionState::Connected | ConnectionState::Connecting if storage.handle == handle => {
                         if storage.smp_timeout {
                             warn!("Ignoring security channel packet after SMP timeout");
                             return Ok(());
@@ -943,9 +965,12 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     ) -> Result<(), crate::BleHostError<C::Error>>
     where
         C: crate::ControllerCmdSync<bt_hci::cmd::le::LeLongTermKeyRequestReply>
+            + crate::ControllerCmdSync<bt_hci::cmd::le::LeLongTermKeyRequestNegativeReply>
             + crate::ControllerCmdAsync<bt_hci::cmd::le::LeEnableEncryption>,
     {
-        use bt_hci::cmd::le::{LeEnableEncryption, LeLongTermKeyRequestReply};
+        #[cfg(feature = "central")]
+        use bt_hci::cmd::le::LeEnableEncryption;
+        use bt_hci::cmd::le::{LeLongTermKeyRequestNegativeReply, LeLongTermKeyRequestReply};
 
         match _event {
             crate::security_manager::SecurityEventData::SendLongTermKey(handle, ediv, rand) => {
@@ -969,17 +994,18 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                             .command(LeLongTermKeyRequestReply::new(handle, ltk.to_le_bytes()))
                             .await?;
                     } else {
-                        warn!("[host] Long term key request reply failed, no long term key");
-                        // Send disconnect event to the controller
-                        self.request_handle_disconnect(handle, DisconnectReason::AuthenticationFailure);
+                        warn!("[host] Long term key request, no long term key");
+                        host.command(LeLongTermKeyRequestNegativeReply::new(handle)).await?;
                     }
                 } else {
-                    warn!("[host] Long term key request reply failed, unknown peer")
+                    warn!("[host] Long term key request, unknown peer");
+                    host.command(LeLongTermKeyRequestNegativeReply::new(handle)).await?;
                 }
             }
             crate::security_manager::SecurityEventData::EnableEncryption(handle, bond_info) => {
                 let role = self.connection_by_handle(handle).map(|x| x.role);
                 if let Some(role) = role {
+                    #[cfg(feature = "central")]
                     if LeConnRole::Central == role {
                         #[cfg(feature = "legacy-pairing")]
                         let (ediv, rand) = (bond_info.ediv, bond_info.rand);
@@ -1120,7 +1146,7 @@ impl<P> DisconnectRequest<'_, P> {
         self.reason
     }
 
-    pub fn confirm(self) {
+    pub fn confirm(self, force: bool) {
         let mut connections = self.connections.borrow_mut();
         let storage = &mut connections[self.index];
         // Only transition if still in DisconnectRequest. The HCI
@@ -1131,7 +1157,11 @@ impl<P> DisconnectRequest<'_, P> {
         if !matches!(storage.state, ConnectionState::DisconnectRequest(_)) {
             return;
         }
-        storage.state = ConnectionState::Disconnecting(self.reason);
+        if force {
+            storage.disconnect(Status::UNSPECIFIED);
+        } else {
+            storage.state = ConnectionState::Disconnecting(self.reason);
+        }
     }
 }
 pub struct ConnectionStorage<P> {
@@ -1140,6 +1170,8 @@ pub struct ConnectionStorage<P> {
     pub role: LeConnRole,
     pub peer_identity: Identity,
     pub params: ConnParams,
+    #[cfg(feature = "subrating")]
+    pub subrating_params: Option<SubratingParams>,
     pub att_mtu: Option<NonZeroU16>,
     pub link_credits: usize,
     pub link_credit_waker: WakerRegistration,
@@ -1260,6 +1292,8 @@ impl<P> ConnectionStorage<P> {
                 irk: None,
             },
             params: ConnParams::new(),
+            #[cfg(feature = "subrating")]
+            subrating_params: None,
             att_mtu: None,
             link_credits: 0,
             link_credit_waker: WakerRegistration::new(),
@@ -1302,6 +1336,36 @@ impl<P> ConnectionStorage<P> {
             #[cfg(feature = "att-queued-writes")]
             prepare_write: PrepareWriteState::new(),
         }
+    }
+
+    pub(crate) fn disconnect(&mut self, reason: Status) {
+        self.state = ConnectionState::Disconnected;
+        self.reassembly.clear();
+        self.acl_send_locked = false;
+        self.link_credit_waker.wake();
+        self.acl_send_lock_waker.wake();
+        self.events.clear();
+        let _ = self.events.try_send(ConnectionEvent::Disconnected { reason });
+        #[cfg(feature = "gatt")]
+        {
+            self.gatt.clear();
+            self.gatt_client.clear();
+            self.gatt_client_waker.wake();
+            self.indication_in_flight = false;
+            self.indication_cfm_received = false;
+            self.indication_slot_waker.wake();
+            self.indication_cfm_waker.wake();
+        }
+        #[cfg(feature = "connection-metrics")]
+        self.metrics.reset();
+        #[cfg(feature = "security")]
+        {
+            self.security_level = SecurityLevel::NoEncryption;
+            self.bondable = false;
+        }
+        #[cfg(feature = "att-queued-writes")]
+        self.prepare_write.clear();
+        self.l2cap_listening = false;
     }
 
     fn inc_ref(&mut self) {
@@ -1497,6 +1561,32 @@ pub(crate) mod tests {
         Box::leak(Box::new(mgr))
     }
 
+    #[cfg(feature = "att-queued-writes")]
+    #[test]
+    fn queued_write_offset_near_u16_max() {
+        let mut state = PrepareWriteState::new();
+        state.queue(1, u16::MAX, &[1]).unwrap();
+        // The next offset would be 0x10000: it does not match, and it must not overflow.
+        assert!(state.queue(1, u16::MAX, &[2]).is_err());
+        assert!(state.queue(1, 0, &[2]).is_err());
+    }
+
+    #[test]
+    fn att_mtu_minimum() {
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(7),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 0), 23);
+        assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 1), 23);
+        assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 22), 23);
+        assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 23), 23);
+        assert!(mgr.exchange_att_mtu(ConnHandle::new(7), 100) >= 23);
+    }
+
     #[test]
     fn peripheral_connection_established() {
         let mgr = setup();
@@ -1590,7 +1680,7 @@ pub(crate) mod tests {
         unwrap!(mgr.disconnected(ConnHandle::new(2), Status::UNSPECIFIED));
 
         // This should be a noop
-        req.confirm();
+        req.confirm(false);
 
         // Polling should not return anything
         assert!(mgr.poll_disconnecting(None).is_pending());
@@ -1634,7 +1724,7 @@ pub(crate) mod tests {
         };
 
         // This should remove it from the list
-        req.confirm();
+        req.confirm(false);
 
         // Polling should not return anything
         assert!(mgr.poll_disconnecting(None).is_pending());
@@ -1787,9 +1877,100 @@ pub(crate) mod tests {
 
         //        unwrap!(mgr.disconnected(ConnHandle::new(3)));
 
-        req.confirm();
+        req.confirm(false);
 
         assert!(mgr.poll_disconnecting(None).is_pending());
+    }
+
+    #[test]
+    fn controller_disconnect_force() {
+        let mgr = setup();
+
+        unwrap!(mgr.connect(
+            ConnHandle::new(2),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_2)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+
+        let Poll::Ready(peripheral) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        // Disconnect request from us
+        peripheral.disconnect();
+
+        let Poll::Ready(req) = mgr.poll_disconnecting(None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        // Controller returned an error (e.g. UNKNOWN_CONN_IDENTIFIER) -> force disconnect
+        req.confirm(true);
+
+        // Polling should not return anything
+        assert!(mgr.poll_disconnecting(None).is_pending());
+
+        // Slot must now be immediately disconnected
+        assert!(!mgr.is_handle_connected(ConnHandle::new(2)));
+
+        // And peripheral.next() must receive Disconnected
+        use crate::connection::ConnectionEvent;
+        assert!(matches!(
+            block_on(peripheral.next()),
+            ConnectionEvent::Disconnected { .. }
+        ));
+    }
+
+    #[test]
+    fn failed_link_updates_reach_the_connection() {
+        use embassy_time::Duration;
+
+        use crate::connection::ConnectionEvent;
+
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(4),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams {
+                conn_interval: Duration::from_millis(30),
+                peripheral_latency: 0,
+                supervision_timeout: Duration::from_secs(5),
+            },
+        ));
+        let Poll::Ready(handle) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        unwrap!(mgr.post_handle_event(
+            ConnHandle::new(4),
+            ConnectionEvent::PhyUpdateFailed {
+                status: Status::DIFFERENT_TRANSACTION_COLLISION
+            }
+        ));
+        assert!(matches!(
+            block_on(handle.next()),
+            ConnectionEvent::PhyUpdateFailed {
+                status: Status::DIFFERENT_TRANSACTION_COLLISION
+            }
+        ));
+
+        unwrap!(mgr.post_handle_event(
+            ConnHandle::new(4),
+            ConnectionEvent::ConnectionParamsUpdateFailed {
+                status: Status::UNACCEPTABLE_CONN_PARAMETERS
+            }
+        ));
+        assert!(matches!(
+            block_on(handle.next()),
+            ConnectionEvent::ConnectionParamsUpdateFailed {
+                status: Status::UNACCEPTABLE_CONN_PARAMETERS
+            }
+        ));
+        // A failed update leaves the parameters as they were
+        let params = handle.params();
+        assert_eq!(params.conn_interval, Duration::from_millis(30));
+        assert_eq!(params.supervision_timeout, Duration::from_secs(5));
     }
 
     #[test]
