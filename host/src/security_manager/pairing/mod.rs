@@ -46,8 +46,9 @@ impl PairingData {
     }
 }
 
+#[cfg(feature = "central")]
 pub mod central;
-#[cfg(feature = "legacy-pairing")]
+#[cfg(all(feature = "legacy-pairing", feature = "central"))]
 pub mod legacy_central;
 #[cfg(feature = "legacy-pairing")]
 pub mod legacy_peripheral;
@@ -96,9 +97,10 @@ pub trait PairingOps<P: PacketPool> {
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum State {
+    #[cfg(feature = "central")]
     Central(central::Pairing),
     Peripheral(peripheral::Pairing),
-    #[cfg(feature = "legacy-pairing")]
+    #[cfg(all(feature = "legacy-pairing", feature = "central"))]
     LegacyCentral(legacy_central::Pairing),
     #[cfg(feature = "legacy-pairing")]
     LegacyPeripheral(legacy_peripheral::Pairing),
@@ -114,14 +116,15 @@ pub struct Pairing {
 impl Pairing {
     pub(crate) fn is_central(&self) -> bool {
         match &self.state {
+            #[cfg(feature = "central")]
             State::Central(_) => true,
-            #[cfg(feature = "legacy-pairing")]
+            #[cfg(all(feature = "legacy-pairing", feature = "central"))]
             State::LegacyCentral(_) => true,
             _ => false,
         }
     }
 
-    #[cfg(feature = "legacy-pairing")]
+    #[cfg(all(feature = "legacy-pairing", feature = "central"))]
     pub(crate) fn is_lesc_central(&self) -> bool {
         matches!(&self.state, State::Central(_))
     }
@@ -133,9 +136,10 @@ impl Pairing {
 
     pub(crate) fn result(&self) -> Option<Result<(), Error>> {
         match &self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.result(),
             State::Peripheral(p) => p.result(),
-            #[cfg(feature = "legacy-pairing")]
+            #[cfg(all(feature = "legacy-pairing", feature = "central"))]
             State::LegacyCentral(c) => c.result(),
             #[cfg(feature = "legacy-pairing")]
             State::LegacyPeripheral(p) => p.result(),
@@ -165,9 +169,10 @@ impl Pairing {
         ops: &mut OPS,
     ) -> Result<(), Error> {
         match &mut self.state {
+            #[cfg(feature = "central")]
             State::Central(central) => central.handle_input(input, &mut self.pairing_data, ops),
             State::Peripheral(peripheral) => peripheral.handle_input(input, &mut self.pairing_data, ops),
-            #[cfg(feature = "legacy-pairing")]
+            #[cfg(all(feature = "legacy-pairing", feature = "central"))]
             State::LegacyCentral(central) => central.handle_input(input, &mut self.pairing_data, ops),
             #[cfg(feature = "legacy-pairing")]
             State::LegacyPeripheral(peripheral) => peripheral.handle_input(input, &mut self.pairing_data, ops),
@@ -176,9 +181,10 @@ impl Pairing {
 
     pub(crate) fn security_level(&self) -> SecurityLevel {
         let is_encrypted = match &self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.is_encrypted(),
             State::Peripheral(p) => p.is_encrypted(),
-            #[cfg(feature = "legacy-pairing")]
+            #[cfg(all(feature = "legacy-pairing", feature = "central"))]
             State::LegacyCentral(c) => c.is_encrypted(),
             #[cfg(feature = "legacy-pairing")]
             State::LegacyPeripheral(p) => p.is_encrypted(),
@@ -198,6 +204,7 @@ impl Pairing {
         self.pairing_data.bond_information.as_ref()
     }
 
+    #[cfg(feature = "central")]
     pub(crate) fn new_central(local_address: Address, peer_address: Address, local_io: IoCapabilities) -> Pairing {
         Pairing {
             pairing_data: PairingData::new(
@@ -210,6 +217,7 @@ impl Pairing {
         }
     }
 
+    #[cfg(feature = "central")]
     pub(crate) fn initiate_central<P: PacketPool, OPS: PairingOps<P>>(
         local_address: Address,
         peer_address: Address,
@@ -281,7 +289,7 @@ impl Pairing {
     }
 
     /// Switch from a LESC Central to a Legacy Central when the peer doesn't support SC.
-    #[cfg(feature = "legacy-pairing")]
+    #[cfg(all(feature = "legacy-pairing", feature = "central"))]
     pub(crate) fn switch_to_legacy_central(self) -> Result<Pairing, Error> {
         use crate::codec::Encode;
 
@@ -315,6 +323,7 @@ impl Pairing {
 
     pub(crate) fn is_waiting_bonded_encryption(&self) -> bool {
         match &self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.is_waiting_bonded_encryption(),
             _ => false,
         }
@@ -338,9 +347,10 @@ impl Pairing {
 
     pub(crate) fn mark_timeout(&mut self) {
         match &mut self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.mark_timeout(),
             State::Peripheral(p) => p.mark_timeout(),
-            #[cfg(feature = "legacy-pairing")]
+            #[cfg(all(feature = "legacy-pairing", feature = "central"))]
             State::LegacyCentral(c) => c.mark_timeout(),
             #[cfg(feature = "legacy-pairing")]
             State::LegacyPeripheral(p) => p.mark_timeout(),
@@ -369,7 +379,7 @@ pub enum Event {
     OobDataReceived { local: OobData, peer: OobData },
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "central"))]
 mod tests {
 
     use super::*;
@@ -415,6 +425,7 @@ mod tests {
         pub(crate) encryptions: heapless::Vec<LongTermKey, 10>,
         pub(crate) connection_events: heapless::Vec<ConnectionEvent, 10>,
         pub(crate) bond_information: Option<BondInformation>,
+        pub(crate) bond_rejected: bool,
         pub(crate) bondable: bool,
         pub(crate) oob_available: bool,
         pub(crate) passkey: Option<u32>,
@@ -431,6 +442,7 @@ mod tests {
                 encryptions: heapless::Vec::new(),
                 connection_events: heapless::Vec::new(),
                 bond_information: None,
+                bond_rejected: false,
                 bondable: false,
                 oob_available: false,
                 passkey: None,
@@ -474,6 +486,9 @@ mod tests {
         }
 
         fn try_enable_bonded_encryption(&mut self) -> Result<Option<BondInformation>, Error> {
+            if self.bond_rejected {
+                return Ok(None);
+            }
             if let Some(bond) = &self.bond_information {
                 self.encryptions.push(bond.ltk.clone()).unwrap();
                 Ok(Some(bond.clone()))
@@ -1199,6 +1214,58 @@ mod tests {
                 panic!("Too many loops");
             }
         }
+    }
+
+    #[test]
+    fn rejected_bond_security_request_does_not_start_pairing() {
+        let peripheral = Address::random([0xff, 1, 2, 3, 4, 5]);
+        let central = Address::random([0xff, 2, 2, 3, 4, 5]);
+
+        let mut peripheral_ops = TestOps::<80>::new(0xDEAD);
+        let mut central_ops = TestOps::<80>::new(0xBEEF);
+        // The central still has a stored bond, but encryption with it already failed
+        // on this connection, so bonded encryption is not available
+        central_ops.bond_information = Some(BondInformation {
+            security_level: SecurityLevel::Encrypted,
+            is_bonded: true,
+            ltk: LongTermKey(1),
+            identity: peripheral.into(),
+            #[cfg(feature = "legacy-pairing")]
+            ediv: 0,
+            #[cfg(feature = "legacy-pairing")]
+            rand: [0; 8],
+            #[cfg(feature = "legacy-pairing")]
+            encryption_key_len: 16,
+        });
+        central_ops.bond_rejected = true;
+
+        let _peripheral_pairing = Pairing::initiate_peripheral(
+            peripheral,
+            central,
+            &mut peripheral_ops,
+            IoCapabilities::NoInputNoOutput,
+            false,
+        )
+        .unwrap();
+        let mut central_pairing = Pairing::new_central(central, peripheral, IoCapabilities::NoInputNoOutput);
+
+        assert_eq!(peripheral_ops.sent_packets[0].command, Command::SecurityRequest);
+        let res = central_pairing.handle_l2cap_command(
+            peripheral_ops.sent_packets[0].command,
+            peripheral_ops.sent_packets[0].payload(),
+            &mut central_ops,
+        );
+
+        // Rejected with Pairing Not Supported (Vol 3, Part H, 2.4.6) and the app is told. No panic
+        // and no second encryption attempt with the rejected key
+        let expected = Error::Security(crate::security_manager::Reason::PairingNotSupported);
+        assert_eq!(res, Err(expected.clone()));
+        assert!(central_ops.sent_packets.is_empty());
+        assert!(central_ops.encryptions.is_empty());
+        assert!(matches!(
+            central_ops.connection_events.as_slice(),
+            [ConnectionEvent::PairingFailed(e)] if *e == expected
+        ));
     }
 
     #[test]

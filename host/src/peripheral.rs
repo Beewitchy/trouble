@@ -59,10 +59,10 @@ impl<'d, C: Controller, P: PacketPool> Peripheral<'d, C, P> {
         data: Advertisement<'k>,
     ) -> Result<Advertiser<'d, C, P>, BleHostError<C::Error>>
     where
-        C: for<'t> ControllerCmdSync<LeSetAdvData>
+        C: ControllerCmdSync<LeSetAdvData>
             + ControllerCmdSync<LeSetAdvParams>
-            + for<'t> ControllerCmdSync<LeSetAdvEnable>
-            + for<'t> ControllerCmdSync<LeSetScanResponseData>,
+            + ControllerCmdSync<LeSetAdvEnable>
+            + ControllerCmdSync<LeSetScanResponseData>,
     {
         let host = &self.host;
 
@@ -147,7 +147,7 @@ impl<'d, C: Controller, P: PacketPool> Peripheral<'d, C, P> {
     /// does not accept any connections.
     pub async fn update_adv_data<'k>(&mut self, data: Advertisement<'k>) -> Result<(), BleHostError<C::Error>>
     where
-        C: for<'t> ControllerCmdSync<LeSetAdvData> + for<'t> ControllerCmdSync<LeSetScanResponseData>,
+        C: ControllerCmdSync<LeSetAdvData> + ControllerCmdSync<LeSetScanResponseData>,
     {
         let host = &self.host;
 
@@ -224,6 +224,7 @@ impl<'d, C: Controller, P: PacketPool> Peripheral<'d, C, P> {
 
         // Clear current advertising terminations
         host.advertise_state().reset();
+        host.command(LeClearAdvSets::new()).await?;
 
         for (i, set) in sets.iter().enumerate() {
             let handle = AdvHandle::new(i as u8);
@@ -286,6 +287,10 @@ impl<'d, C: Controller, P: PacketPool> Peripheral<'d, C, P> {
 
         trace!("[host] enabling extended advertising");
         host.advertise_state().start(handles);
+        #[cfg(feature = "per-connection-address")]
+        for (i, set) in sets.iter().enumerate() {
+            host.advertise_state().set_address(AdvHandle::new(i as u8), set.address);
+        }
         host.command(LeSetExtAdvEnable::new(true, handles)).await?;
         drop.defuse();
         Ok(Advertiser {

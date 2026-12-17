@@ -8,6 +8,8 @@ use bt_hci::cmd::le::{
 };
 use bt_hci::cmd::status::ReadRssi;
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
+#[cfg(feature = "per-connection-address")]
+use bt_hci::param::{AdvHandle, BdAddr};
 use bt_hci::param::{
     AllPhys, ConnHandle, DisconnectReason, FilterDuplicates, FrameSpaceInitiator, LeConnRole, PhyKind, PhyMask,
     PhyOptions, SpacingTypes, Status,
@@ -334,6 +336,7 @@ pub enum ConnectionEvent {
 pub struct ConnectionParamsRequest {
     params: RequestedConnParams,
     handle: ConnHandle,
+    identifier: Option<u8>,
     responded: bool,
     #[cfg(feature = "connection-params-update")]
     l2cap: bool,
@@ -343,11 +346,13 @@ impl ConnectionParamsRequest {
     pub(crate) fn new(
         params: RequestedConnParams,
         handle: ConnHandle,
+        identifier: Option<u8>,
         #[cfg(feature = "connection-params-update")] l2cap: bool,
     ) -> Self {
         Self {
             params,
             handle,
+            identifier,
             responded: false,
             #[cfg(feature = "connection-params-update")]
             l2cap,
@@ -391,7 +396,10 @@ impl ConnectionParamsRequest {
         {
             Ok(()) => {
                 let param = ConnParamUpdateRes { result: 0 };
-                stack.host().send_conn_param_update_res(self.handle, &param).await
+                stack
+                    .host()
+                    .send_conn_param_update_res(self.handle, self.identifier, &param)
+                    .await
             }
             Err(BleHostError::BleHost(crate::Error::Hci(bt_hci::param::Error::UNKNOWN_CONN_IDENTIFIER))) => {
                 Err(crate::Error::Disconnected.into())
@@ -413,7 +421,10 @@ impl ConnectionParamsRequest {
     {
         self.responded = true;
         let param = ConnParamUpdateRes { result: 1 };
-        stack.host().send_conn_param_update_res(self.handle, &param).await
+        stack
+            .host()
+            .send_conn_param_update_res(self.handle, self.identifier, &param)
+            .await
     }
 }
 
@@ -448,7 +459,10 @@ impl ConnectionParamsRequest {
                 if self.l2cap {
                     // Use L2CAP signaling to update connection parameters
                     let param = ConnParamUpdateRes { result: 0 };
-                    stack.host().send_conn_param_update_res(self.handle, &param).await
+                    stack
+                        .host()
+                        .send_conn_param_update_res(self.handle, self.identifier, &param)
+                        .await
                 } else {
                     let interval_min: bt_hci::param::Duration<1_250> = bt_hci_duration(params.min_connection_interval);
                     let interval_max: bt_hci::param::Duration<1_250> = bt_hci_duration(params.max_connection_interval);
@@ -489,7 +503,10 @@ impl ConnectionParamsRequest {
         self.responded = true;
         if self.l2cap {
             let param = ConnParamUpdateRes { result: 1 };
-            stack.host().send_conn_param_update_res(self.handle, &param).await
+            stack
+                .host()
+                .send_conn_param_update_res(self.handle, self.identifier, &param)
+                .await
         } else {
             stack
                 .host()
@@ -681,6 +698,18 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
         self.manager.peer_identity(self.index)
     }
 
+    /// The extended advertising set that made this connection, if one did.
+    #[cfg(feature = "per-connection-address")]
+    pub fn adv_handle(&self) -> Option<AdvHandle> {
+        self.manager.connection(self.index).adv_handle
+    }
+
+    /// Our address on this connection, if the extended advertising set that made it had its own address.
+    #[cfg(feature = "per-connection-address")]
+    pub fn local_address(&self) -> Option<BdAddr> {
+        self.manager.connection(self.index).local_address
+    }
+
     /// The current connection params
     pub fn params(&self) -> ConnParams {
         self.manager.params(self.index)
@@ -713,6 +742,12 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
     #[cfg(feature = "security")]
     pub(crate) async fn try_enable_encryption(&self) -> Result<(), Error> {
         self.manager.try_enable_encryption(self.index).await
+    }
+
+    /// Request encryption with a bonded peer if not yet established, without waiting for it.
+    #[cfg(feature = "security")]
+    pub(crate) fn start_encryption(&self) -> Result<(), Error> {
+        self.manager.start_encryption(self.index).map(|_| ())
     }
 
     /// Get the encrypted state of the connection
@@ -749,6 +784,25 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
     ///
     pub fn set_bondable(&self, bondable: bool) -> Result<(), Error> {
         self.manager.set_bondable(self.index, bondable)
+    }
+
+    /// Get whether the connection accepts pairing.
+    pub fn pairable(&self) -> Result<bool, Error> {
+        self.manager.get_pairable(self.index)
+    }
+
+    /// Set whether the connection accepts pairing.
+    ///
+    /// By default a connection is pairable.
+    ///
+    /// On a connection that is not pairable, the peripheral answers a Pairing Request with
+    /// Pairing Failed, reason Pairing Not Supported, as a device without pairing support does.
+    /// A bonded peer can still encrypt the link with its bond.
+    ///
+    /// Unlike [`Connection::set_bondable`], which still lets a peer pair without bonding, this
+    /// refuses the pairing itself.
+    pub fn set_pairable(&self, pairable: bool) -> Result<(), Error> {
+        self.manager.set_pairable(self.index, pairable)
     }
 
     /// Confirm that the displayed pass key matches the one displayed on the other party

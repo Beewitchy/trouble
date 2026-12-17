@@ -36,8 +36,6 @@ const MIN_L2CAP_MPS: u16 = 23;
 
 struct State {
     next_req_id: u8,
-    accept_waker: WakerRegistration,
-    create_waker: WakerRegistration,
     disconnect_waker: WakerRegistration,
     /// Bitmask tracking which SPSMs (0x0001..=0x00FF) have active listeners.
     registered_spsms: [u32; 8],
@@ -47,6 +45,15 @@ struct State {
 pub struct ChannelManager<'d, P: PacketPool> {
     state: RefCell<State>,
     channels: &'d RefCell<[ChannelStorage<P::Packet>]>,
+}
+
+impl<P: PacketPool> Drop for ChannelManager<'_, P> {
+    fn drop(&mut self) {
+        // The storage is borrowed from `HostResources` and would otherwise keep its pooled packets.
+        for storage in self.channels.borrow_mut().iter_mut() {
+            *storage = ChannelStorage::new();
+        }
+    }
 }
 
 pub(crate) struct PacketChannel<P, const QLEN: usize> {
@@ -76,6 +83,11 @@ impl<P, const QLEN: usize> PacketChannel<P, QLEN> {
 
     pub fn poll_receive(&self, cx: &mut Context<'_>) -> Poll<Option<Pdu<P>>> {
         self.chan.poll_receive(cx)
+    }
+
+    /// Number of SDUs in the queue.
+    pub fn len(&self) -> usize {
+        self.chan.len()
     }
 
     pub fn clear(&self) {
@@ -120,8 +132,6 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         Self {
             state: RefCell::new(State {
                 next_req_id: 0,
-                accept_waker: WakerRegistration::new(),
-                create_waker: WakerRegistration::new(),
                 disconnect_waker: WakerRegistration::new(),
                 registered_spsms: [0; 8],
             }),
@@ -217,11 +227,9 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                 #[cfg(feature = "channel-metrics")]
                 storage.metrics.reset();
                 storage.close();
+                storage.create_waker.wake();
             }
         }
-        let mut state = self.state.borrow_mut();
-        state.accept_waker.wake();
-        state.create_waker.wake();
         Ok(())
     }
 
@@ -269,9 +277,7 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         connections: &ConnectionManager<'_, P>,
     ) -> Result<L2capPendingConnection<'d, P>, Error> {
         poll_fn(|cx| {
-            let mut state = self.state.borrow_mut();
-            state.accept_waker.register(cx.waker());
-            core::mem::drop(state);
+            let connected = connections.register_l2cap_accept(conn, cx.waker());
 
             let mut channels = self.channels.borrow_mut();
             for (idx, chan) in channels.iter_mut().enumerate() {
@@ -288,7 +294,7 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                     _ => {}
                 }
             }
-            if !connections.is_handle_connected(conn) {
+            if !connected {
                 return Poll::Ready(Err(Error::Disconnected));
             }
             Poll::Pending
@@ -448,6 +454,8 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
             storage.mtu = mtu;
             storage.mps = mps;
             storage.flow_control = CreditFlowControl::new(*flow_policy, credits);
+            // May be capped to the inbound queue size.
+            credits = storage.flow_control.available();
             storage.state = ChannelState::Connecting(req_id);
         })?;
 
@@ -486,10 +494,10 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         ble: BleHost<'_, T, P>,
         cx: Option<&mut Context<'_>>,
     ) -> Poll<Result<L2capChannel<'d, P>, BleHostError<T::Error>>> {
-        if let Some(cx) = cx {
-            self.state.borrow_mut().create_waker.register(cx.waker());
-        }
         let mut storage = self.channel_mut(idx);
+        if let Some(cx) = cx {
+            storage.create_waker.register(cx.waker());
+        }
         // Check if we've been disconnected while waiting
         if !ble.connections().is_handle_connected(conn) {
             return Poll::Ready(Err(Error::Disconnected.into()));
@@ -725,6 +733,7 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                         let req = ConnectionParamsRequest::new(
                             params,
                             conn,
+                            Some(header.identifier),
                             #[cfg(feature = "connection-params-update")]
                             true,
                         );
@@ -766,7 +775,7 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         manager: &ConnectionManager<'_, P>,
     ) -> Result<(), Error> {
         let result = {
-            let mut state = self.state.borrow_mut();
+            let state = self.state.borrow_mut();
             if !state.is_spsm_registered(req.spsm) {
                 Err(LeCreditConnResultCode::SpsmNotSupported)
             } else if req.mps < MIN_L2CAP_MPS || req.mtu < MIN_L2CAP_MTU {
@@ -783,7 +792,7 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                     storage.state = ChannelState::PeerConnecting(identifier);
                 }) {
                     Ok(_) => {
-                        state.accept_waker.wake();
+                        manager.wake_l2cap_accept(conn);
                         Ok(())
                     }
                     Err(Error::L2capConnectError(result)) => Err(result),
@@ -826,10 +835,10 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                             identifier
                         );
                         storage.state = ChannelState::Disconnected;
+                        storage.create_waker.wake();
                     }
                 }
             }
-            self.state.borrow_mut().create_waker.wake();
             return Err(Error::NotFound);
         };
 
@@ -840,13 +849,13 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                 storage.peer_mps = res.mps;
                 storage.peer_mtu = res.mtu;
                 storage.state = ChannelState::Connected;
-                self.state.borrow_mut().create_waker.wake();
+                storage.create_waker.wake();
                 Ok(())
             }
             other => {
                 warn!("Channel open request failed: {:?}", other);
                 storage.state = ChannelState::ConnectFailed(other);
-                self.state.borrow_mut().create_waker.wake();
+                storage.create_waker.wake();
                 Err(Error::L2capConnectError(other))
             }
         }
@@ -1128,9 +1137,10 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         &self,
         handle: ConnHandle,
         host: &BleHost<'_, T, P>,
+        identifier: Option<u8>,
         param: &ConnParamUpdateRes,
     ) -> Result<(), BleHostError<T::Error>> {
-        let identifier = self.next_request_id();
+        let identifier = identifier.unwrap_or_else(|| self.next_request_id());
         let mut tx = [0; 16];
         host.l2cap_signal(handle, identifier, param, &mut tx[..]).await
     }
@@ -1155,7 +1165,8 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         let (conn, cid, credits) = {
             let mut chan = self.channel_mut(index);
             if chan.state == ChannelState::Connected {
-                (chan.conn.unwrap(), chan.cid, chan.flow_control.process())
+                let free_slots = (config::L2CAP_RX_QUEUE_SIZE - chan.inbound.len()) as u16;
+                (chan.conn.unwrap(), chan.cid, chan.flow_control.process(free_slots))
             } else {
                 debug!("[l2cap][flow_control_process] channel {:?} not found", index);
                 return Err(Error::NotFound.into());
@@ -1360,6 +1371,7 @@ pub struct ChannelStorage<P> {
     peer_mtu: u16,
     peer_credits: u16,
     credit_waker: WakerRegistration,
+    create_waker: WakerRegistration,
 
     inbound: PacketChannel<P, { config::L2CAP_RX_QUEUE_SIZE }>,
     #[cfg(not(feature = "l2cap-sdu-reassembly-optimization"))]
@@ -1489,6 +1501,7 @@ impl<P> ChannelStorage<P> {
             peer_mtu: 0,
             peer_credits: 0,
             credit_waker: WakerRegistration::new(),
+            create_waker: WakerRegistration::new(),
             refcount: 0,
             inbound: PacketChannel::new(),
             #[cfg(not(feature = "l2cap-sdu-reassembly-optimization"))]
@@ -1579,15 +1592,19 @@ impl Default for CreditFlowPolicy {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) struct CreditFlowControl {
     policy: CreditFlowPolicy,
+    /// Credits the peer holds.
     credits: u16,
+    /// Credits used by the peer since the last grant.
     received: u16,
 }
 
 impl CreditFlowControl {
+    /// Initial credits are capped to the inbound queue size.
     const fn new(policy: CreditFlowPolicy, initial_credits: u16) -> Self {
+        let max = config::L2CAP_RX_QUEUE_SIZE as u16;
         Self {
             policy,
-            credits: initial_credits,
+            credits: if initial_credits > max { max } else { initial_credits },
             received: 0,
         }
     }
@@ -1606,19 +1623,24 @@ impl CreditFlowControl {
         self.credits = self.credits.saturating_add(amount);
     }
 
-    // Check if policy says we should grant more credits
-    fn process(&mut self) -> Option<u16> {
+    /// Credits to grant, if the policy says so. The peer never holds more credits than
+    /// there are free inbound queue slots, so it cannot overflow the queue.
+    fn process(&mut self, free_slots: u16) -> Option<u16> {
+        let grant = self.received.min(free_slots.saturating_sub(self.credits));
+        if grant == 0 {
+            return None;
+        }
         match self.policy {
             CreditFlowPolicy::Every(count) => {
                 if self.received >= count {
-                    Some(self.received)
+                    Some(grant)
                 } else {
                     None
                 }
             }
             CreditFlowPolicy::MinThreshold(threshold) => {
                 if self.credits < threshold {
-                    Some(self.received)
+                    Some(grant)
                 } else {
                     None
                 }
@@ -2040,5 +2062,177 @@ mod tests {
         // The minimum itself is accepted.
         let _ = ble.channels().signal(conn, &request(23, 23), ble.connections());
         assert_eq!(channels_in_use(), 1);
+    }
+
+    #[test]
+    fn dropping_stack_returns_channel_packets() {
+        use crate::tests::{live_packets, CountingPool};
+
+        let mut resources: HostResources<CountingPool, 1, 1> = HostResources::new();
+        let builder = crate::new(MockController::new(), &mut resources);
+        let channels = &builder.host_state.as_ref().unwrap().channels;
+        let conn = ConnHandle::new(33);
+        let idx = channels
+            .alloc(conn, None, |storage| {
+                storage.conn = Some(conn);
+                storage.state = ChannelState::Connected;
+            })
+            .unwrap();
+        channels
+            .channel(idx)
+            .inbound
+            .try_send(Pdu::new(CountingPool::allocate().unwrap(), 0))
+            .unwrap();
+        assert_eq!(live_packets(), 1);
+
+        drop(builder.build());
+        assert_eq!(live_packets(), 0);
+    }
+
+    /// The peer never holds more credits than there are free inbound queue slots.
+    #[test]
+    fn credits_never_exceed_free_rx_queue_slots() {
+        let queue = config::L2CAP_RX_QUEUE_SIZE as u16;
+        for policy in [CreditFlowPolicy::Every(1), CreditFlowPolicy::MinThreshold(queue)] {
+            // Initial credits are capped to the queue size.
+            let mut fc = CreditFlowControl::new(policy, 2 * queue);
+            assert_eq!(fc.available(), queue);
+
+            // The peer fills the queue, the reader takes one SDU: one slot is free.
+            fc.confirm_received(queue);
+            let queued = queue - 1;
+            let grant = fc.process(queue - queued).unwrap();
+            fc.confirm_granted(grant);
+            assert_eq!(fc.available() + queued, queue, "{policy:?}");
+
+            // The reader empties the queue: the peer gets all credits back.
+            let grant = fc.process(queue).unwrap();
+            fc.confirm_granted(grant);
+            assert_eq!(fc.available(), queue, "{policy:?}");
+        }
+    }
+
+    /// A waker that counts how often it is woken.
+    struct CountingWaker(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// One task per connection waits for a connection request on its own connection. Polling
+    /// one listener must not wake the other, or the two wake each other without end. A
+    /// disconnect wakes the listener on that connection only.
+    #[test]
+    fn listeners_on_two_connections_do_not_wake_each_other() {
+        use core::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Waker};
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let ble = MockController::new();
+        let builder = crate::new(ble, &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+
+        let conns = [ConnHandle::new(33), ConnHandle::new(34)];
+        for (index, conn) in conns.iter().enumerate() {
+            ble.connections()
+                .connect(
+                    *conn,
+                    Address::new(AddrKind::PUBLIC, BdAddr::new([index as u8; 6])),
+                    LeConnRole::Peripheral,
+                    ConnParams::new(),
+                )
+                .unwrap();
+        }
+
+        let woken = [
+            Arc::new(CountingWaker(AtomicUsize::new(0))),
+            Arc::new(CountingWaker(AtomicUsize::new(0))),
+        ];
+        let wakers = [Waker::from(woken[0].clone()), Waker::from(woken[1].clone())];
+        let mut first = core::pin::pin!(ble.channels().next_pending(conns[0], ble.connections()));
+        let mut second = core::pin::pin!(ble.channels().next_pending(conns[1], ble.connections()));
+        for _ in 0..3 {
+            assert!(first.as_mut().poll(&mut Context::from_waker(&wakers[0])).is_pending());
+            assert!(second.as_mut().poll(&mut Context::from_waker(&wakers[1])).is_pending());
+        }
+        assert_eq!(woken[0].0.load(Ordering::Relaxed), 0);
+        assert_eq!(woken[1].0.load(Ordering::Relaxed), 0);
+
+        // A disconnect ends the wait on that connection only.
+        ble.connections().disconnected(conns[0], Status::UNSPECIFIED).unwrap();
+        ble.channels().disconnected(conns[0]).unwrap();
+        assert_eq!(woken[0].0.load(Ordering::Relaxed), 1);
+        assert_eq!(woken[1].0.load(Ordering::Relaxed), 0);
+    }
+
+    /// Two tasks wait for the peer's response to their own connection request. Polling one must
+    /// not wake the other, and a response wakes the task whose request it answers.
+    #[test]
+    fn channels_being_created_do_not_wake_each_other() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Waker};
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let ble = MockController::new();
+        let builder = crate::new(ble, &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+
+        let conns = [ConnHandle::new(33), ConnHandle::new(34)];
+        let mut indexes = [ChannelIndex(0); 2];
+        for (index, conn) in conns.iter().enumerate() {
+            ble.connections()
+                .connect(
+                    *conn,
+                    Address::new(AddrKind::PUBLIC, BdAddr::new([index as u8; 6])),
+                    LeConnRole::Central,
+                    ConnParams::new(),
+                )
+                .unwrap();
+            indexes[index] = ble
+                .channels()
+                .alloc(*conn, None, |storage| {
+                    storage.state = ChannelState::Connecting(index as u8 + 1);
+                })
+                .unwrap();
+        }
+
+        let woken = [
+            Arc::new(CountingWaker(AtomicUsize::new(0))),
+            Arc::new(CountingWaker(AtomicUsize::new(0))),
+        ];
+        let wakers = [Waker::from(woken[0].clone()), Waker::from(woken[1].clone())];
+        for _ in 0..3 {
+            for index in 0..2 {
+                let mut cx = Context::from_waker(&wakers[index]);
+                assert!(ble
+                    .channels()
+                    .poll_created(conns[index], indexes[index], ble, Some(&mut cx))
+                    .is_pending());
+            }
+        }
+        assert_eq!(woken[0].0.load(Ordering::Relaxed), 0);
+        assert_eq!(woken[1].0.load(Ordering::Relaxed), 0);
+
+        // The peer refuses the second request: only its task is woken.
+        ble.channels()
+            .handle_connect_response(
+                conns[1],
+                2,
+                &LeCreditConnRes::reject(LeCreditConnResultCode::NoResources),
+            )
+            .unwrap_err();
+        assert_eq!(woken[0].0.load(Ordering::Relaxed), 0);
+        assert_eq!(woken[1].0.load(Ordering::Relaxed), 1);
     }
 }

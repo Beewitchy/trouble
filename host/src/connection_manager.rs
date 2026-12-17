@@ -5,6 +5,8 @@ use core::future::Future;
 use core::num::NonZeroU16;
 use core::task::{Context, Poll};
 
+#[cfg(feature = "per-connection-address")]
+use bt_hci::param::AdvHandle;
 use bt_hci::param::{AddrKind, BdAddr, ConnHandle, DisconnectReason, LeConnRole, Status};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
@@ -15,17 +17,23 @@ use embassy_time::TimeoutError;
 #[cfg(feature = "subrating")]
 use crate::connection::SubratingParams;
 use crate::connection::{ConnParams, Connection, ConnectionEvent, SecurityLevel};
+#[cfg(not(feature = "security"))]
+use crate::cursor::WriteCursor;
+#[cfg(feature = "per-connection-address")]
+use crate::host::AdvHandleState::{self, Advertising};
 use crate::host::EventHandler;
 use crate::pdu::Pdu;
 use crate::prelude::sar::PacketReassembly;
 #[cfg(feature = "security")]
 use crate::security_manager::{SecurityEventData, SecurityManager};
+#[cfg(not(feature = "security"))]
+use crate::types::l2cap::{L2capHeader, L2CAP_CID_LE_U_SECURITY_MANAGER};
 use crate::{config, Address, Error, Identity, PacketPool};
 
 /// Resolvable private addresses used on a connection.
 ///
-/// Holds the Resolvable Private Addresses (RPAs) for a connection that were
-/// resolved by the controller.
+/// Holds the Resolvable Private Addresses (RPAs) used on a connection, whether the
+/// controller resolved them or the host did through a bond's IRK.
 #[cfg(feature = "security")]
 #[derive(Debug, Default, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -106,14 +114,26 @@ type GattChannel<P> = Channel<NoopRawMutex, Pdu<P>, { config::L2CAP_RX_QUEUE_SIZ
 pub(crate) struct ConnectionManager<'d, P: PacketPool> {
     state: RefCell<State>,
     connections: &'d RefCell<[ConnectionStorage<P::Packet>]>,
+    #[cfg(feature = "per-connection-address")]
+    adv_handles: &'d RefCell<[AdvHandleState]>,
     outbound: Channel<NoopRawMutex, (ConnHandle, Pdu<P::Packet>), { config::L2CAP_TX_QUEUE_SIZE }>,
     #[cfg(feature = "security")]
     pub(crate) security_manager: SecurityManager<'d>,
 }
 
+impl<P: PacketPool> Drop for ConnectionManager<'_, P> {
+    fn drop(&mut self) {
+        // The storage is borrowed from `HostResources` and would otherwise keep its pooled packets.
+        for storage in self.connections.borrow_mut().iter_mut() {
+            *storage = ConnectionStorage::new();
+        }
+    }
+}
+
 impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     pub(crate) fn new(
         connections: &'d RefCell<[ConnectionStorage<P::Packet>]>,
+        #[cfg(feature = "per-connection-address")] adv_handles: &'d RefCell<[AdvHandleState]>,
         #[cfg(feature = "security")] bond_storage: &'d RefCell<heapless::VecView<crate::BondInformation>>,
     ) -> Self {
         Self {
@@ -124,6 +144,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 default_link_credits: 0,
             }),
             connections,
+            #[cfg(feature = "per-connection-address")]
+            adv_handles,
             outbound: Channel::new(),
             #[cfg(feature = "security")]
             security_manager: SecurityManager::new(bond_storage),
@@ -354,6 +376,16 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         self.connection(index).peer_identity
     }
 
+    /// Records that advertising set `adv`, advertising as `addr`, made the connection `handle`.
+    #[cfg(feature = "per-connection-address")]
+    pub(crate) fn set_adv_source(&self, handle: ConnHandle, adv: AdvHandle, addr: Option<BdAddr>) {
+        if let Some(mut storage) = self.connection_by_handle_mut(handle) {
+            storage.adv_handle = Some(adv);
+            storage.local_address = addr;
+        }
+        self.state.borrow_mut().peripheral_waker.wake();
+    }
+
     pub(crate) fn params(&self, index: u8) -> ConnParams {
         self.connection(index).params
     }
@@ -465,6 +497,24 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             .unwrap_or(false)
     }
 
+    /// Registers the waker of the task waiting for an L2CAP connection request on `h`. Returns
+    /// `false` when `h` is not connected.
+    pub(crate) fn register_l2cap_accept(&self, h: ConnHandle, waker: &core::task::Waker) -> bool {
+        self.with_connected_handle(h, |storage| {
+            storage.l2cap_accept_waker.register(waker);
+            Ok(())
+        })
+        .is_ok()
+    }
+
+    /// Wakes the task waiting for an L2CAP connection request on `h`.
+    pub(crate) fn wake_l2cap_accept(&self, h: ConnHandle) {
+        let _ = self.with_connected_handle(h, |storage| {
+            storage.l2cap_accept_waker.wake();
+            Ok(())
+        });
+    }
+
     pub(crate) fn reassembly<F: FnOnce(&mut PacketReassembly<P::Packet>) -> Result<R, Error>, R>(
         &self,
         h: ConnHandle,
@@ -533,6 +583,11 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 #[cfg(not(feature = "security"))]
                 let identity = Identity::from(peer_addr);
                 storage.peer_identity = identity;
+                #[cfg(feature = "per-connection-address")]
+                {
+                    storage.adv_handle = None;
+                    storage.local_address = None;
+                }
                 storage.role = role;
                 storage.params = params;
                 #[cfg(feature = "subrating")]
@@ -546,7 +601,16 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 }
                 #[cfg(feature = "security")]
                 {
-                    storage.resolvable_addrs = resolvable_addrs;
+                    // When a bond matched an address other than its identity, the controller did
+                    // not resolve the peer and the event's address is the RPA the peer used on
+                    // air: record it, as `ResolvablePrivateAddrs::peer` documents, so SMP's f5/f6
+                    // use the on-air address (Core Spec Vol 3, Part H, 2.2.7-2.2.8).
+                    storage.resolvable_addrs = ResolvablePrivateAddrs {
+                        peer: resolvable_addrs
+                            .peer
+                            .or_else(|| (identity.addr != peer_addr).then_some(peer_addr.addr)),
+                        ..resolvable_addrs
+                    };
                 }
 
                 match role {
@@ -586,6 +650,13 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             if let ConnectionState::Connecting = storage.state {
                 let handle = storage.handle;
                 let r = storage.role;
+                #[cfg(feature = "per-connection-address")]
+                if r == LeConnRole::Peripheral && storage.adv_handle.is_none() {
+                    let sets = self.adv_handles.borrow();
+                    if sets.iter().any(|s| matches!(s, Advertising(_, Some(_)))) {
+                        continue;
+                    }
+                }
                 if r == role {
                     if !peers.is_empty() {
                         for peer in peers.iter() {
@@ -793,14 +864,15 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             .is_some_and(|b| b.is_bonded)
     }
 
+    /// Request encryption with a bonded peer without waiting; returns the address to wait on, or `None` if already encrypted.
     #[cfg(feature = "security")]
-    pub(crate) async fn try_enable_encryption(&self, index: u8) -> Result<(), Error> {
+    pub(crate) fn start_encryption(&self, index: u8) -> Result<Option<Address>, Error> {
         let address = {
             let storage = self.connection(index);
             if storage.state != ConnectionState::Connected {
                 return Err(Error::Disconnected);
             } else if storage.security_level != SecurityLevel::NoEncryption {
-                return Ok(());
+                return Ok(None);
             }
             storage
                 .resolvable_addrs
@@ -812,6 +884,14 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         if !self.security_manager.is_pairing_in_progress(address) {
             self.request_security(index, false)?;
         }
+        Ok(Some(address))
+    }
+
+    #[cfg(feature = "security")]
+    pub(crate) async fn try_enable_encryption(&self, index: u8) -> Result<(), Error> {
+        let Some(address) = self.start_encryption(index)? else {
+            return Ok(());
+        };
         match self.security_manager.wait_finished(address).await {
             Ok(()) => Ok(()),
             Err(Error::Busy) => {
@@ -863,6 +943,37 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             }
             _ => Err(Error::Disconnected),
         }
+    }
+
+    pub(crate) fn get_pairable(&self, index: u8) -> Result<bool, Error> {
+        let storage = self.connection(index);
+        match storage.state {
+            ConnectionState::Connected => {
+                #[cfg(feature = "security")]
+                {
+                    Ok(storage.pairable)
+                }
+                #[cfg(not(feature = "security"))]
+                Ok(false)
+            }
+            _ => Err(Error::Disconnected),
+        }
+    }
+
+    pub(crate) fn set_pairable(&self, index: u8, pairable: bool) -> Result<(), Error> {
+        #[cfg(feature = "security")]
+        {
+            let mut storage = self.connection_mut(index);
+            match storage.state {
+                ConnectionState::Connected => {
+                    storage.pairable = pairable;
+                    Ok(())
+                }
+                _ => Err(Error::Disconnected),
+            }
+        }
+        #[cfg(not(feature = "security"))]
+        Err(Error::NotSupported)
     }
 
     pub(crate) fn set_bondable(&self, index: u8, bondable: bool) -> Result<(), Error> {
@@ -936,6 +1047,27 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                     }
                     _ => (),
                 }
+            }
+        }
+        #[cfg(not(feature = "security"))]
+        {
+            // A device that does not support pairing answers every SMP command with Pairing Failed,
+            // reason Pairing Not Supported (Core 5.4, Vol 3, Part H, Section 3.3). The answer does not
+            // depend on the PDU, so an empty PDU or a Pairing Failed gets it too.
+            if self.connection_by_handle(handle).is_some() {
+                // Pairing Failed command code, then reason Pairing Not Supported
+                const PAIRING_NOT_SUPPORTED: [u8; 2] = [0x05, 0x05];
+                let l2cap = L2capHeader {
+                    channel: L2CAP_CID_LE_U_SECURITY_MANAGER,
+                    length: PAIRING_NOT_SUPPORTED.len() as u16,
+                };
+                let mut packet = pdu.into_inner();
+                let mut w = WriteCursor::new(packet.as_mut());
+                w.write_hci(&l2cap)?;
+                w.append(&PAIRING_NOT_SUPPORTED)?;
+                let len = w.len();
+                self.try_outbound(handle, Pdu::new(packet, len))?;
+                warn!("[host] got security manager PDU but 'security' feature is not enabled.");
             }
         }
         Ok(())
@@ -1169,6 +1301,12 @@ pub struct ConnectionStorage<P> {
     pub handle: ConnHandle,
     pub role: LeConnRole,
     pub peer_identity: Identity,
+    /// The advertising set that made this connection, from LE Advertising Set Terminated.
+    #[cfg(feature = "per-connection-address")]
+    pub adv_handle: Option<AdvHandle>,
+    /// That advertising set's own random address: our address on this connection.
+    #[cfg(feature = "per-connection-address")]
+    pub local_address: Option<BdAddr>,
     pub params: ConnParams,
     #[cfg(feature = "subrating")]
     pub subrating_params: Option<SubratingParams>,
@@ -1185,6 +1323,8 @@ pub struct ConnectionStorage<P> {
     #[cfg(feature = "security")]
     pub bondable: bool,
     #[cfg(feature = "security")]
+    pub pairable: bool,
+    #[cfg(feature = "security")]
     pub oob_available: bool,
     #[cfg(feature = "security")]
     pub bond_rejected: bool,
@@ -1195,6 +1335,7 @@ pub struct ConnectionStorage<P> {
     #[cfg(feature = "legacy-pairing")]
     pub encryption_key_len: u8,
     pub l2cap_listening: bool,
+    pub l2cap_accept_waker: WakerRegistration,
     pub events: EventChannel,
     pub reassembly: PacketReassembly<P>,
     #[cfg(feature = "gatt")]
@@ -1291,6 +1432,10 @@ impl<P> ConnectionStorage<P> {
                 #[cfg(feature = "security")]
                 irk: None,
             },
+            #[cfg(feature = "per-connection-address")]
+            adv_handle: None,
+            #[cfg(feature = "per-connection-address")]
+            local_address: None,
             params: ConnParams::new(),
             #[cfg(feature = "subrating")]
             subrating_params: None,
@@ -1313,6 +1458,7 @@ impl<P> ConnectionStorage<P> {
             #[cfg(feature = "legacy-pairing")]
             encryption_key_len: 0,
             l2cap_listening: false,
+            l2cap_accept_waker: WakerRegistration::new(),
             events: EventChannel::new(),
             #[cfg(feature = "gatt")]
             gatt: GattChannel::new(),
@@ -1332,6 +1478,8 @@ impl<P> ConnectionStorage<P> {
             #[cfg(feature = "security")]
             bondable: false,
             #[cfg(feature = "security")]
+            pairable: true,
+            #[cfg(feature = "security")]
             oob_available: false,
             #[cfg(feature = "att-queued-writes")]
             prepare_write: PrepareWriteState::new(),
@@ -1344,6 +1492,7 @@ impl<P> ConnectionStorage<P> {
         self.acl_send_locked = false;
         self.link_credit_waker.wake();
         self.acl_send_lock_waker.wake();
+        self.l2cap_accept_waker.wake();
         self.events.clear();
         let _ = self.events.try_send(ConnectionEvent::Disconnected { reason });
         #[cfg(feature = "gatt")]
@@ -1362,6 +1511,7 @@ impl<P> ConnectionStorage<P> {
         {
             self.security_level = SecurityLevel::NoEncryption;
             self.bondable = false;
+            self.pairable = true;
         }
         #[cfg(feature = "att-queued-writes")]
         self.prepare_write.clear();
@@ -1555,6 +1705,8 @@ pub(crate) mod tests {
         >::new())));
         let mgr = ConnectionManager::new(
             storage,
+            #[cfg(feature = "per-connection-address")]
+            Box::leak(Box::new(RefCell::new([]))),
             #[cfg(feature = "security")]
             bond_storage,
         );
@@ -1997,5 +2149,103 @@ pub(crate) mod tests {
         handle.disconnect();
 
         assert!(!mgr.is_handle_connected(ConnHandle::new(3)));
+    }
+
+    // The address SMP's f5/f6 take for the peer must be the one it used on air
+    // (Core Spec Vol 3, Part H, 2.2.7-2.2.8), whoever resolved it.
+
+    // A synthetic public identity address; nothing ties it to the IRK.
+    #[cfg(feature = "security")]
+    const BOND_IDENTITY_ADDR: [u8; 6] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+    // The `crypto::tests::rpa_test` vector: this RPA resolves with this IRK.
+    #[cfg(feature = "security")]
+    const BOND_IRK: u128 = 0x8b3958c158ed64467bd27bc90d3cf54d;
+    #[cfg(feature = "security")]
+    const BOND_RPA: [u8; 6] = [0x92, 0xf2, 0x8f, 0x84, 0x72, 0x4f];
+
+    #[cfg(feature = "security")]
+    fn bond_identity() -> Identity {
+        Identity {
+            addr: Address::new(AddrKind::PUBLIC, BdAddr::new(BOND_IDENTITY_ADDR)),
+            irk: IdentityResolvingKey::new(BOND_IRK),
+        }
+    }
+
+    #[cfg(feature = "security")]
+    fn setup_bonded() -> &'static ConnectionManager<'static, DefaultPacketPool> {
+        let mgr = setup();
+        unwrap!(mgr.security_manager.add_bond_information(BondInformation::new(
+            bond_identity(),
+            LongTermKey::new(1),
+            SecurityLevel::Encrypted,
+            true,
+        )));
+        mgr
+    }
+
+    /// Connects `peer_addr` and returns the connection's identity and peer RPA.
+    #[cfg(feature = "security")]
+    fn connect_peer(
+        mgr: &ConnectionManager<'static, DefaultPacketPool>,
+        peer_addr: Address,
+        resolvable_addrs: ResolvablePrivateAddrs,
+    ) -> (Identity, Option<BdAddr>) {
+        unwrap!(mgr.connect_with_rpas(
+            ConnHandle::new(1),
+            peer_addr,
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+            resolvable_addrs,
+        ));
+        let storage = unwrap!(mgr.connection_by_handle(ConnHandle::new(1)));
+        (storage.peer_identity, storage.resolvable_addrs.peer)
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn host_resolved_rpa_is_recorded_as_the_peers_on_air_address() {
+        let (peer_identity, peer_rpa) = connect_peer(
+            setup_bonded(),
+            Address::random(BOND_RPA),
+            ResolvablePrivateAddrs::none(),
+        );
+        assert_eq!(peer_identity, bond_identity());
+        assert_eq!(peer_rpa, Some(BdAddr::new(BOND_RPA)));
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn controller_resolved_rpa_is_kept() {
+        let (peer_identity, peer_rpa) = connect_peer(
+            setup_bonded(),
+            Address::new(AddrKind::RESOLVABLE_PRIVATE_OR_PUBLIC, BdAddr::new(BOND_IDENTITY_ADDR)),
+            ResolvablePrivateAddrs {
+                local: None,
+                peer: Some(BdAddr::new(BOND_RPA)),
+            },
+        );
+        assert_eq!(peer_identity, bond_identity());
+        assert_eq!(peer_rpa, Some(BdAddr::new(BOND_RPA)));
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn peer_on_its_identity_address_records_no_rpa() {
+        let (peer_identity, peer_rpa) = connect_peer(
+            setup_bonded(),
+            Address::new(AddrKind::PUBLIC, BdAddr::new(BOND_IDENTITY_ADDR)),
+            ResolvablePrivateAddrs::none(),
+        );
+        assert_eq!(peer_identity, bond_identity());
+        assert_eq!(peer_rpa, None);
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn unbonded_peer_records_no_rpa() {
+        let (peer_identity, peer_rpa) =
+            connect_peer(setup(), Address::random(BOND_RPA), ResolvablePrivateAddrs::none());
+        assert_eq!(peer_identity, Identity::from(Address::random(BOND_RPA)));
+        assert_eq!(peer_rpa, None);
     }
 }
