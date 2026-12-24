@@ -848,6 +848,20 @@ impl<'stack, C: Controller, P: PacketPool> StackBuilder<'stack, C, P> {
         self
     }
 
+    /// Set whether new connections are bondable by default.
+    ///
+    /// Defaults to `false`. This is applied when each connection is created so
+    /// the bondable state is available before incoming pairing traffic is
+    /// processed. Individual connections can still override it with
+    /// [`Connection::set_bondable`].
+    ///
+    /// Only relevant if the feature `security` is enabled.
+    #[cfg(feature = "security")]
+    pub fn set_default_bondable(mut self, bondable: bool) -> Self {
+        self.host_state().connections.set_default_bondable(bondable);
+        self
+    }
+
     /// Set the IO capabilities used by the security manager.
     ///
     /// Only relevant if the feature `security` is enabled.
@@ -943,6 +957,19 @@ impl<'stack, C: Controller, P: PacketPool> Stack<'stack, C, P> {
     #[cfg(feature = "iso")]
     pub fn iso(&self) -> iso::Iso<'_, C, P> {
         iso::Iso::new(self.host())
+    }
+
+    /// Set whether new connections are bondable by default.
+    ///
+    /// Defaults to `false`. This is applied when each connection is created so
+    /// the bondable state is available before incoming pairing traffic is
+    /// processed. Individual connections can still override it with
+    /// [`Connection::set_bondable`].
+    ///
+    /// Only relevant if the feature `security` is enabled.
+    #[cfg(feature = "security")]
+    pub fn set_default_bondable(&self, bondable: bool) {
+        self.host_state.connections.set_default_bondable(bondable);
     }
 
     /// Set the IO capabilities used by the security manager.

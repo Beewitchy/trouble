@@ -770,7 +770,9 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
 
     /// Set whether the connection is bondable or not.
     ///
-    /// By default a connection is **not** bondable.
+    /// By default a connection uses the stack's default bondable setting, which
+    /// is **not** bondable unless configured with
+    /// [`StackBuilder::set_default_bondable`](crate::StackBuilder::set_default_bondable).
     ///
     /// This must be set before pairing is initiated. Once the pairing procedure has started
     /// this field is ignored.
