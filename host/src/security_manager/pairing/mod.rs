@@ -179,8 +179,8 @@ impl Pairing {
         }
     }
 
-    pub(crate) fn security_level(&self) -> SecurityLevel {
-        let is_encrypted = match &self.state {
+    pub(crate) fn is_encrypted(&self) -> bool {
+        match &self.state {
             #[cfg(feature = "central")]
             State::Central(c) => c.is_encrypted(),
             State::Peripheral(p) => p.is_encrypted(),
@@ -188,8 +188,11 @@ impl Pairing {
             State::LegacyCentral(c) => c.is_encrypted(),
             #[cfg(feature = "legacy-pairing")]
             State::LegacyPeripheral(p) => p.is_encrypted(),
-        };
-        if is_encrypted {
+        }
+    }
+
+    pub(crate) fn security_level(&self) -> SecurityLevel {
+        if self.is_encrypted() {
             self.pairing_data
                 .bond_information
                 .as_ref()
@@ -1077,6 +1080,85 @@ mod tests {
             peripheral_pairing.security_level(),
             SecurityLevel::EncryptedAuthenticated
         );
+    }
+
+    #[test]
+    fn bonded_central_ignores_security_request_while_encrypting() {
+        let peripheral = Address::random([0xff, 1, 2, 3, 4, 5]);
+        let central = Address::random([0xff, 2, 2, 3, 4, 5]);
+
+        let mut peripheral_ops = TestOps::<80>::new(0xDEAD);
+        let mut central_ops = TestOps::<80>::new(0xBEEF);
+        central_ops.bond_information = Some(BondInformation {
+            security_level: SecurityLevel::EncryptedAuthenticated,
+            is_bonded: true,
+            ltk: LongTermKey(1),
+            identity: peripheral.into(),
+            #[cfg(feature = "legacy-pairing")]
+            ediv: 0,
+            #[cfg(feature = "legacy-pairing")]
+            rand: [0; 8],
+            #[cfg(feature = "legacy-pairing")]
+            encryption_key_len: 16,
+        });
+        peripheral_ops.bond_information = Some(BondInformation {
+            security_level: SecurityLevel::EncryptedAuthenticated,
+            is_bonded: true,
+            ltk: LongTermKey(1),
+            identity: central.into(),
+            #[cfg(feature = "legacy-pairing")]
+            ediv: 0,
+            #[cfg(feature = "legacy-pairing")]
+            rand: [0; 8],
+            #[cfg(feature = "legacy-pairing")]
+            encryption_key_len: 16,
+        });
+
+        let mut central_pairing = Pairing::initiate_central(
+            central,
+            peripheral,
+            &mut central_ops,
+            IoCapabilities::NoInputNoOutput,
+            true,
+        )
+        .unwrap();
+        assert_eq!(central_ops.encryptions.len(), 1);
+
+        let _peripheral_pairing = Pairing::initiate_peripheral(
+            peripheral,
+            central,
+            &mut peripheral_ops,
+            IoCapabilities::NoInputNoOutput,
+            false,
+        )
+        .unwrap();
+        assert_eq!(peripheral_ops.sent_packets.len(), 1);
+        assert_eq!(peripheral_ops.sent_packets[0].command, Command::SecurityRequest);
+
+        central_pairing
+            .handle_l2cap_command(
+                peripheral_ops.sent_packets[0].command,
+                peripheral_ops.sent_packets[0].payload(),
+                &mut central_ops,
+            )
+            .unwrap();
+
+        assert_eq!(central_ops.encryptions.len(), 1);
+        assert!(central_ops.connection_events.is_empty());
+        assert_eq!(central_pairing.security_level(), SecurityLevel::NoEncryption);
+
+        central_pairing
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
+            .unwrap();
+        assert_eq!(central_ops.connection_events.len(), 1);
+        assert!(matches!(
+            central_ops.connection_events[0],
+            ConnectionEvent::PairingComplete {
+                security_level: SecurityLevel::EncryptedAuthenticated,
+                bond: None
+            }
+        ));
+        assert_eq!(central_pairing.security_level(), SecurityLevel::EncryptedAuthenticated);
     }
 
     #[test]

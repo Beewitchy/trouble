@@ -368,6 +368,10 @@ impl Inner {
             handle,
             peer_identity,
         } = *cmd;
+        if command == Command::SecurityRequest && storage.security_level != SecurityLevel::NoEncryption {
+            trace!("[security manager] Ignoring Security Request on already encrypted connection");
+            return Ok(());
+        }
         if self.is_idle() && command == Command::SecurityRequest {
             self.pairing_sm = Some(Pairing::new_central(
                 self.connection_local_address(storage)?,
@@ -464,6 +468,11 @@ impl Inner {
     ) -> Result<(), Error> {
         let mut bond = None;
         let res: Result<(), Error> = if let Some(sm) = Self::pairing_sm_for(self.pairing_sm.as_mut(), storage) {
+            if encrypted && sm.is_encrypted() {
+                // A duplicate encryption success or key-refresh event after the pairing already
+                // completed must not be fed back into a terminal state machine.
+                return Ok(());
+            }
             let mut ops = PairingOpsImpl {
                 bonds,
                 events,
@@ -1326,6 +1335,148 @@ mod tests {
             Box::leak(Box::new(RefCell::new([]))),
             bond_storage,
         )))
+    }
+
+    #[cfg(feature = "central")]
+    fn central_inner(peer_address: Address) -> Inner {
+        let secret_key = crypto::SecretKey::new();
+        let public_key = secret_key.public_key();
+        Inner {
+            secret_key,
+            public_key,
+            passkey: None,
+            state: SecurityManagerData {
+                local_address: Some(Address::random([1, 2, 3, 4, 5, 7])),
+                local_irk: None,
+                local_rpa: None,
+            },
+            pairing_sm: None,
+            finished_waker: WakerRegistration::new(),
+            io_capabilities: IoCapabilities::NoInputNoOutput,
+            #[cfg(feature = "legacy-pairing")]
+            secure_connections_only: false,
+        }
+    }
+
+    #[cfg(feature = "central")]
+    #[test]
+    fn security_request_while_bonded_encryption_is_ignored() {
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(9);
+        let peer_addr = Address::random([0x30, 2, 3, 4, 5, 6]);
+        let peer = Identity::from(peer_addr);
+        unwrap!(mgr.connect(handle, peer_addr, LeConnRole::Central, ConnParams::new()));
+
+        let mut inner = central_inner(peer_addr);
+        let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
+        unwrap!(bonds.push(BondInformation::new(
+            peer,
+            LongTermKey::new(1),
+            SecurityLevel::EncryptedAuthenticated,
+            true,
+        )));
+        let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+        let request = [0x0D];
+        let cmd = SmpCommand {
+            command: Command::SecurityRequest,
+            payload: &request,
+            handle,
+            peer_identity: peer,
+        };
+
+        unwrap!(mgr.with_connected_handle(handle, |storage| {
+            inner.handle_central(&mut bonds, &events, &cmd, mgr, storage)?;
+            while events.try_receive().is_ok() {}
+            assert!(inner.pairing_sm.as_ref().is_some_and(|sm| sm.result().is_none()));
+
+            inner.handle_central(&mut bonds, &events, &cmd, mgr, storage)?;
+            assert!(events.try_receive().is_err());
+            assert!(inner.pairing_sm.as_ref().is_some_and(|sm| sm.result().is_none()));
+            assert_eq!(bonds.len(), 1);
+            Ok(())
+        }));
+    }
+
+    #[cfg(feature = "central")]
+    #[test]
+    fn encrypted_pairing_ignores_late_security_request_and_duplicate_encryption() {
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(10);
+        let peer_addr = Address::random([0x31, 2, 3, 4, 5, 6]);
+        let peer = Identity::from(peer_addr);
+        unwrap!(mgr.connect(handle, peer_addr, LeConnRole::Central, ConnParams::new()));
+
+        let mut inner = central_inner(peer_addr);
+        let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
+        unwrap!(bonds.push(BondInformation::new(
+            peer,
+            LongTermKey::new(1),
+            SecurityLevel::EncryptedAuthenticated,
+            true,
+        )));
+        let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+        let request = [0x0D];
+        let cmd = SmpCommand {
+            command: Command::SecurityRequest,
+            payload: &request,
+            handle,
+            peer_identity: peer,
+        };
+
+        unwrap!(mgr.with_connected_handle(handle, |storage| {
+            inner.handle_central(&mut bonds, &events, &cmd, mgr, storage)?;
+            while events.try_receive().is_ok() {}
+            inner.handle_encryption_success(&mut bonds, &events, true, mgr, storage)?;
+            while events.try_receive().is_ok() {}
+            while storage.events.try_receive().is_ok() {}
+            assert_eq!(storage.security_level, SecurityLevel::EncryptedAuthenticated);
+            assert_eq!(inner.pairing_sm.as_ref().and_then(|sm| sm.result()), Some(Ok(())));
+
+            inner.handle_central(&mut bonds, &events, &cmd, mgr, storage)?;
+            assert!(events.try_receive().is_err());
+            assert_eq!(inner.pairing_sm.as_ref().and_then(|sm| sm.result()), Some(Ok(())));
+
+            inner.handle_encryption_success(&mut bonds, &events, true, mgr, storage)?;
+            assert!(events.try_receive().is_err());
+            assert!(storage.events.try_receive().is_err());
+            assert_eq!(inner.pairing_sm.as_ref().and_then(|sm| sm.result()), Some(Ok(())));
+            assert_eq!(storage.security_level, SecurityLevel::EncryptedAuthenticated);
+            Ok(())
+        }));
+    }
+
+    #[test]
+    fn duplicate_encryption_success_after_peripheral_pairing_is_ignored() {
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(11);
+        let peer_addr = Address::random([0x32, 2, 3, 4, 5, 6]);
+        let peer = Identity::from(peer_addr);
+        unwrap!(mgr.connect(handle, peer_addr, LeConnRole::Peripheral, ConnParams::new()));
+
+        let mut inner = test_inner(peer_addr);
+        let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
+        unwrap!(bonds.push(BondInformation::new(
+            peer,
+            LongTermKey::new(1),
+            SecurityLevel::EncryptedAuthenticated,
+            true,
+        )));
+        let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+
+        unwrap!(mgr.with_connected_handle(handle, |storage| {
+            inner.handle_encryption_success(&mut bonds, &events, true, mgr, storage)?;
+            while events.try_receive().is_ok() {}
+            while storage.events.try_receive().is_ok() {}
+            assert_eq!(storage.security_level, SecurityLevel::EncryptedAuthenticated);
+            assert_eq!(inner.pairing_sm.as_ref().and_then(|sm| sm.result()), Some(Ok(())));
+
+            inner.handle_encryption_success(&mut bonds, &events, true, mgr, storage)?;
+            assert!(events.try_receive().is_err());
+            assert!(storage.events.try_receive().is_err());
+            assert_eq!(inner.pairing_sm.as_ref().and_then(|sm| sm.result()), Some(Ok(())));
+            assert_eq!(storage.security_level, SecurityLevel::EncryptedAuthenticated);
+            Ok(())
+        }));
     }
 
     fn test_inner(peer_address: Address) -> Inner {
