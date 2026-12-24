@@ -214,6 +214,11 @@ impl Pairing {
                 // SM test spec SM/CEN/PIS/BV-03-C: ignore security requests while waiting for pairing response
                 Ok(Step::WaitingPairingResponse)
             }
+            (Step::WaitingBondedLinkEncryption, Input::Command(Command::SecurityRequest, _)) => {
+                // The peer can request security while bonded encryption is already in flight.
+                // Ignore the request and wait for the encryption result instead of failing it.
+                Ok(Step::WaitingBondedLinkEncryption)
+            }
             (Step::WaitingPairingResponse, Input::Command(Command::PairingResponse, payload)) => {
                 Self::handle_pairing_response_and_send_key(payload, pairing_data, ops)
             }
