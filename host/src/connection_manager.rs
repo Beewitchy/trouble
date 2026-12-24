@@ -106,6 +106,8 @@ struct State {
     peripheral_waker: WakerRegistration,
     disconnect_waker: WakerRegistration,
     default_link_credits: usize,
+    #[cfg(feature = "security")]
+    default_bondable: bool,
 }
 
 type EventChannel = Channel<NoopRawMutex, ConnectionEvent, { config::CONNECTION_EVENT_QUEUE_SIZE }>;
@@ -142,6 +144,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 peripheral_waker: WakerRegistration::new(),
                 disconnect_waker: WakerRegistration::new(),
                 default_link_credits: 0,
+                #[cfg(feature = "security")]
+                default_bondable: false,
             }),
             connections,
             #[cfg(feature = "per-connection-address")]
@@ -564,6 +568,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         let mut state = self.state.borrow_mut();
         let default_credits = state.default_link_credits;
         let default_att_mtu = self.default_att_mtu();
+        #[cfg(feature = "security")]
+        let default_bondable = state.default_bondable;
 
         for (idx, storage) in self.connections.borrow_mut().iter_mut().enumerate() {
             if ConnectionState::Disconnected == storage.state && storage.refcount == 0 {
@@ -596,6 +602,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 }
                 #[cfg(feature = "security")]
                 {
+                    storage.bondable = default_bondable;
                     storage.bond_rejected = false;
                     storage.smp_timeout = false;
                 }
@@ -974,6 +981,11 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         }
         #[cfg(not(feature = "security"))]
         Err(Error::NotSupported)
+    }
+
+    #[cfg(feature = "security")]
+    pub(crate) fn set_default_bondable(&self, bondable: bool) {
+        self.state.borrow_mut().default_bondable = bondable;
     }
 
     pub(crate) fn set_bondable(&self, index: u8, bondable: bool) -> Result<(), Error> {
@@ -1784,6 +1796,33 @@ pub(crate) mod tests {
             handle.peer_address(),
             Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_2))
         );
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn default_bondable_applies_to_new_connections() {
+        let mgr = setup();
+        mgr.set_default_bondable(true);
+        let handle = ConnHandle::new(1);
+        let peer = Address::random(ADDR_1);
+        let role = LeConnRole::Peripheral;
+        unwrap!(mgr.connect(handle, peer, role, ConnParams::new()));
+        let Poll::Ready(conn) = mgr.poll_accept(role, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        let index = conn.index();
+        assert!(unwrap!(conn.bondable()));
+        unwrap!(conn.set_bondable(false));
+        assert!(!unwrap!(conn.bondable()));
+        unwrap!(mgr.disconnected(handle, Status::UNSPECIFIED));
+        drop(conn);
+
+        unwrap!(mgr.connect(handle, peer, role, ConnParams::new()));
+        let Poll::Ready(conn) = mgr.poll_accept(role, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        assert_eq!(conn.index(), index);
+        assert!(unwrap!(conn.bondable()));
     }
 
     #[test]
